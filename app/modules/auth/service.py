@@ -318,3 +318,80 @@ async def reset_password(
     # End all existing sessions on password change.
     user.token_invalidated_at = now
     await session.flush()
+
+
+# --- Account deletion -------------------------------------------------------
+
+# Files the person gave only to identify themselves. Policy, claim and
+# endorsement documents stay with the policy and claim records they belong to.
+_PERSONAL_FILE_PURPOSES = ("avatar", "kyc")
+
+
+async def delete_account(session: AsyncSession, user: User) -> list[str]:
+    """Close ``user``'s account and erase their personal details.
+
+    Google Play requires apps that create accounts to let people delete them.
+    What is erased: name, email, mobile, address, photo, password, the profile
+    (date of birth, PAN, Aadhaar, income, occupation, lifestyle), settings,
+    family members, saved assets, notifications, KYC documents and the photo
+    and KYC files. What is kept: policies, claims, transactions and requests,
+    which an insurance intermediary's records may need to keep; they stay
+    linked to the closed user row, which no longer names anyone.
+
+    The row itself stays (soft delete) so those records keep their owner and
+    the CRM's link (``crm.accounts.client_user_id``) does not dangle. The email
+    is replaced by a unique placeholder, so the person can sign up again with
+    the same address as a new account. Every session ends at once.
+
+    Returns the storage keys of the erased files; the caller deletes them from
+    disk after the transaction commits.
+    """
+    # Local imports keep this module's import graph as it was.
+    from app.db.models.assets import Asset
+    from app.db.models.engagement import Notification
+    from app.db.models.family import FamilyMember
+    from app.db.models.files import StoredFile
+    from app.db.models.identity import UserSetting
+    from app.db.models.kyc import KycDocument
+
+    user_id = user.id
+    for model in (FamilyMember, Asset, Notification, KycDocument, UserSetting):
+        rows = await session.execute(select(model).where(model.user_id == user_id))
+        for row in rows.scalars().all():
+            await session.delete(row)
+
+    keys: list[str] = []
+    files = await session.execute(
+        select(StoredFile).where(
+            StoredFile.owner_user_id == user_id,
+            StoredFile.purpose.in_(_PERSONAL_FILE_PURPOSES),
+        )
+    )
+    for stored in files.scalars().all():
+        keys.append(stored.storage_key)
+        await session.delete(stored)
+
+    profile = await _load_profile(session, user_id)
+    if profile is not None:
+        profile.date_of_birth = None
+        profile.pan_number = None
+        profile.aadhaar_number = None
+        profile.annual_income = None
+        profile.occupation = None
+        profile.lifestyle = None
+
+    now = datetime.now(UTC)
+    user.email = f"deleted-{user_id}@deleted.invalid"
+    user.full_name = None
+    user.phone = None
+    user.phone_verified_at = None
+    user.address = None
+    user.photo_url = None
+    user.password_hash = None
+    user.status = "INACTIVE"
+    user.is_deleted = True
+    user.deleted_at = now
+    user.token_invalidated_at = now
+    await session.flush()
+    logger.info("account deleted", extra={"user_id": str(user_id)})
+    return keys
