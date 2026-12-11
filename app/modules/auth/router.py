@@ -2,6 +2,7 @@
 
 Paths match the EXISTING frontend contract (src/constants/apiRoutes.ts):
   POST /auth/signup, /auth/signin, /auth/signout
+  POST /auth/delete-account               (close own account; Google Play rule)
   POST /auth/social                       (Google / Apple, Firebase ID token)
   POST /auth/phone                        (mobile number, Firebase Phone Auth)
   GET  /auth/session                      (session bootstrap)
@@ -23,7 +24,7 @@ import logging
 from fastapi import APIRouter, Depends, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core import firebase_tokens
+from app.core import firebase_tokens, storage
 from app.core.config import Settings, get_settings
 from app.core.cookies import clear_auth_cookies, set_csrf_cookie, set_session_cookie
 from app.core.envelope import success
@@ -194,6 +195,32 @@ async def signout(
         await service.revoke_all_sessions(session, db_user)
     clear_auth_cookies(response, settings)
     return success(None, "Signed out")
+
+
+@router.post("/delete-account")
+async def delete_account(
+    response: Response,
+    _csrf: None = Depends(enforce_csrf),
+    user: CurrentUser = Depends(require_authenticated),
+    session: AsyncSession = Depends(get_session),
+    settings: Settings = Depends(get_settings),
+) -> dict:
+    """Close the signed-in person's account and erase their personal details.
+
+    Cookie-authenticated, so CSRF-protected like signout. See
+    ``service.delete_account`` for what is erased and what is kept.
+    """
+    db_user = await service.get_user_by_email(session, user.email)
+    if db_user is None:
+        raise ApiError("Account not found", status_code=404)
+    keys = await service.delete_account(session, db_user)
+    # Files go only once the database change is saved, so a failed commit
+    # never leaves records pointing at missing files.
+    await session.commit()
+    for key in keys:
+        storage.delete_quietly(settings, key)
+    clear_auth_cookies(response, settings)
+    return success(None, "Your account has been deleted")
 
 
 @router.post("/invite/verify")

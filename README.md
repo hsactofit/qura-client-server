@@ -103,6 +103,7 @@ Phase 2 recap: SQLAlchemy models, Alembic (sole schema authority), DB guard.
 | POST | `/api/client/auth/signin` | Email + password login | public bootstrap |
 | GET | `/api/client/auth/session` | Session bootstrap for the SPA | session cookie |
 | POST | `/api/client/auth/signout` | Logout (revokes sessions) | session + CSRF |
+| POST | `/api/client/auth/delete-account` | Close own account (Google Play requires it): erases name, email, mobile, address, photo, password, profile (DOB, PAN, Aadhaar, income), settings, family, assets, notifications, KYC documents and the photo/KYC files; keeps policies, claims, transactions and requests on the closed row; ends every session; the email can sign up again | session + CSRF |
 | POST | `/api/client/auth/invite/verify` | Validate an invite token | public |
 | POST | `/api/client/auth/forgot-password` | Request a reset (no enumeration) | public |
 | POST | `/api/client/auth/reset-password` | Consume a reset token | public |
