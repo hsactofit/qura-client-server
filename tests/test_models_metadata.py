@@ -37,6 +37,7 @@ TABLES_IN_INITIAL_MIGRATION = {
 # table added by a later migration).
 EXPECTED_TABLES = TABLES_IN_INITIAL_MIGRATION | {
     "kyc_documents",  # added in migration 0003
+    "quote_choices",  # added in migration 0007
 }
 
 
