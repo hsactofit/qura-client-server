@@ -16,6 +16,7 @@ Entity groups:
 - files:         StoredFile
 - kyc:           KycDocument
 - reference:     MasterData
+- quotes:        QuoteChoice
 - admin:         AuditLog
 """
 
@@ -37,6 +38,7 @@ from app.db.models.identity import (
 )
 from app.db.models.kyc import KycDocument
 from app.db.models.policies import Policy
+from app.db.models.quotes import QuoteChoice
 from app.db.models.reference import MasterData
 from app.db.models.support import SupportTicket, TicketMessage
 from app.db.models.transactions import Transaction
@@ -61,5 +63,6 @@ __all__ = [
     "StoredFile",
     "KycDocument",
     "MasterData",
+    "QuoteChoice",
     "AuditLog",
 ]

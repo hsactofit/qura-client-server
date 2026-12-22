@@ -114,6 +114,7 @@ _TABLE_MIGRATIONS = [
     ("20261023_0004_0004_crm_sync.py", "qura_migration_0004"),
     ("20261030_0005_0005_callback_requests.py", "qura_migration_0005"),
     ("20261125_0007_0007_phone_verified_at.py", "qura_migration_0007"),
+    ("20261223_0008_0008_quote_choices.py", "qura_migration_0008"),
 ]
 
 

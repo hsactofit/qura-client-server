@@ -85,6 +85,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     from app.modules.notifications.router import router as notifications_router
     from app.modules.policies.router import router as policies_router
     from app.modules.profile.router import router as profile_router
+    from app.modules.quotes.router import router as quotes_router
     from app.modules.reference.router import router as reference_router
     from app.modules.rm.router import router as rm_router
     from app.modules.support.router import requests_router as support_requests_router
@@ -104,6 +105,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(notifications_router, prefix=api)
     app.include_router(support_router, prefix=api)
     app.include_router(support_requests_router, prefix=api)
+    app.include_router(quotes_router, prefix=api)
     app.include_router(reference_router, prefix=api)
     app.include_router(rm_router, prefix=api)
 
