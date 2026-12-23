@@ -4,7 +4,9 @@ A quotation request in the CRM (``crm.quote_requests``) on an account linked to
 this client (``crm.accounts.client_user_id``) shows here once the advisor has
 shared it with the customer (``shared_at``). The client sees each insurer's
 premium, IDV and add-ons next to the add-ons they asked for, and can choose one.
-The choice is stored in ``client.quote_choices``; the CRM pulls it.
+The choice is stored in ``client.quote_choices``; the CRM pulls it. A quotation
+deleted in the CRM is hidden. The filter reads ``deleted_at`` through JSON so it
+also works on a CRM database that does not have the column yet.
 """
 
 from __future__ import annotations
@@ -33,6 +35,7 @@ _REQUESTS_SQL = text(
     FROM crm.quote_requests q
     JOIN crm.accounts a ON a.id = q.account_id
     WHERE a.client_user_id = :uid AND q.shared_at IS NOT NULL AND q.status = ANY(:visible)
+      AND to_jsonb(q) ->> 'deleted_at' IS NULL
     ORDER BY q.shared_at DESC
     LIMIT 50
     """
@@ -178,6 +181,7 @@ async def choose(
                 JOIN crm.quote_offers o ON o.quote_request_id = q.id
                 WHERE q.id = :rid AND o.id = :oid AND a.client_user_id = :uid
                   AND q.shared_at IS NOT NULL AND o.premium IS NOT NULL AND o.status <> 'DECLINED'
+                  AND to_jsonb(q) ->> 'deleted_at' IS NULL
                 """
             ),
             {"rid": rid, "oid": oid, "uid": uid},
