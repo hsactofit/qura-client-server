@@ -208,3 +208,24 @@ def test_list_and_choose_for_signed_in_client(db_client, store, patched) -> None
     assert ("choose", str(user.id), str(REQ), str(TATA), "ok") in [
         tuple(str(x) if isinstance(x, uuid.UUID) else x for x in c) for c in patched
     ]
+
+
+@pytest.mark.asyncio
+async def test_a_quotation_deleted_in_the_crm_is_left_out() -> None:
+    """Both queries, read as text: the scripted session above does not run SQL."""
+    seen: list[str] = []
+
+    class _Recorder(_Session):
+        async def execute(self, *args: Any, **_kwargs: Any) -> _Result:
+            seen.append(str(args[0]))
+            return self.results.pop(0)
+
+    assert await service.list_quotes(_Recorder(_Result(scalar=2), _Result()), str(USER)) == []
+    with pytest.raises(ApiError) as gone:
+        await service.choose(
+            _Recorder(_Result(scalar=2), _Result()), str(USER), str(REQ), str(TATA), None
+        )
+    assert gone.value.status_code == 404
+    queries = [q for q in seen if "FROM crm.quote_requests" in q]
+    assert len(queries) == 2
+    assert all("->> 'deleted_at' IS NULL" in q for q in queries)
