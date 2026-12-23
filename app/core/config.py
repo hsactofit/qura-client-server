@@ -120,7 +120,7 @@ class Settings(BaseSettings):
     # and independent of the reference backend's variable names.
     openai_api_key: str = ""
     openai_api_base: str = "https://api.openai.com/v1"
-    openai_model_name: str = "gpt-4.1"
+    openai_model_name: str = "gpt-5.4-mini"
     # Upper bound on how long an extraction HTTP call may take (seconds).
     openai_timeout_seconds: int = 60
 

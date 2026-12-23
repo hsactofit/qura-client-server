@@ -50,6 +50,7 @@ EXTRACTION_FIELDS = (
 
 _MAX_TEXT_CHARS = 40000
 _MAX_OUTPUT_TOKENS = 6000
+_MAX_REASONING_TOKENS = 4000
 # Benefits / exclusions kept from a reading (the prompt asks for no more).
 MAX_POINTS = 20
 _MAX_SCAN_PAGES = 8
@@ -246,13 +247,18 @@ async def _chat_completion(
 ) -> dict[str, Any]:
     base = settings.openai_api_base.rstrip("/")
     headers = {"Authorization": f"Bearer {settings.openai_api_key}"}
-    body = {
+    body: dict[str, Any] = {
         "model": settings.openai_model_name,
         "messages": messages,
-        "temperature": 0,
-        "max_tokens": _MAX_OUTPUT_TOKENS,
         "response_format": {"type": "json_object"},
     }
+    if settings.openai_model_name.startswith("gpt-5"):
+        # These think before answering, and that counts towards the output limit.
+        body["reasoning_effort"] = "low"
+        body["max_completion_tokens"] = _MAX_OUTPUT_TOKENS + _MAX_REASONING_TOKENS
+    else:
+        body["temperature"] = 0
+        body["max_tokens"] = _MAX_OUTPUT_TOKENS
     async with httpx.AsyncClient(timeout=settings.openai_timeout_seconds) as client:
         resp = await client.post(
             f"{base}/chat/completions", headers=headers, json=body
