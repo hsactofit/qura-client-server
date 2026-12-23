@@ -36,6 +36,7 @@ _SENSITIVE_FIELDS: frozenset[str] = frozenset(
         "database_url",
         "database_password",
         "openai_api_key",
+        "anthropic_api_key",
         "internal_token",
     }
 )
@@ -118,6 +119,10 @@ class Settings(BaseSettings):
     # endpoints report extraction as unavailable instead of inventing data;
     # upload still persists the user-provided fields. All values are Qura-owned
     # and independent of the reference backend's variable names.
+    # Claude reads the documents when its key is set; OpenAI is the backup, or
+    # the only reader without one.
+    anthropic_api_key: str = ""
+    anthropic_model_name: str = "claude-haiku-5-5"
     openai_api_key: str = ""
     openai_api_base: str = "https://api.openai.com/v1"
     openai_model_name: str = "gpt-5.4-mini"

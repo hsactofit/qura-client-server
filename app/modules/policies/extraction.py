@@ -6,7 +6,8 @@ authoritative, and the result is only ever ``verification_status = self_reported
 until a user confirms it.
 
 Key guarantees:
-- When no provider is configured (``QURA_OPENAI_API_KEY`` empty), extraction is
+- When no provider is configured (neither ``QURA_ANTHROPIC_API_KEY`` nor
+  ``QURA_OPENAI_API_KEY`` set), extraction is
   reported as UNAVAILABLE via :class:`ExtractionUnavailable`. We never fabricate
   values to simulate success.
 - Any field the model cannot determine is ``None`` (explicit missing state),
@@ -14,8 +15,8 @@ Key guarantees:
 - Secrets, raw document bytes, and model stack traces are kept out of logs and
   out of error messages returned to the client.
 
-The provider is an OpenAI-compatible Chat Completions / Responses API, selected
-to match the reference backend's approach while using Qura-owned configuration.
+Claude reads the document; an OpenAI-compatible Chat Completions API is the
+backup when Claude is not set up or fails.
 """
 
 from __future__ import annotations
@@ -25,7 +26,9 @@ import json
 import logging
 from typing import Any
 
+import anthropic
 import httpx
+from anthropic.types import ImageBlockParam, MessageParam, TextBlockParam
 
 from app.core.config import Settings
 from app.core.uploads import DetectedFile
@@ -150,7 +153,7 @@ class ExtractionUnavailable(ExtractionError):
 
 
 def is_configured(settings: Settings) -> bool:
-    return bool(settings.openai_api_key)
+    return bool(settings.anthropic_api_key or settings.openai_api_key)
 
 
 def _secret_fingerprint(api_key: str) -> str:
@@ -240,6 +243,68 @@ def _render_pdf_pages(data: bytes) -> list[str]:
         logger.warning("Scanned PDF rendering failed: %s", type(exc).__name__)
         return []
     return urls
+
+
+def _claude_content(
+    content: str | list[dict[str, Any]],
+) -> list[ImageBlockParam | TextBlockParam]:
+    """The user message in Claude's shape: page images first, then the text."""
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}]
+    images: list[ImageBlockParam | TextBlockParam] = []
+    texts: list[ImageBlockParam | TextBlockParam] = []
+    for part in content:
+        if part["type"] == "text":
+            texts.append({"type": "text", "text": part["text"]})
+            continue
+        head, data = part["image_url"]["url"].split(";base64,", 1)
+        # The upload check and the page renderer only let through JPEG, PNG and WebP.
+        media_type: Any = head.removeprefix("data:")
+        images.append(
+            {
+                "type": "image",
+                "source": {"type": "base64", "media_type": media_type, "data": data},
+            }
+        )
+    return images + texts
+
+
+async def _claude_message(
+    settings: Settings, messages: list[dict[str, Any]]
+) -> dict[str, Any]:
+    system, user = messages
+    request: list[MessageParam] = [
+        {"role": "user", "content": _claude_content(user["content"])}
+    ]
+    async with anthropic.AsyncAnthropic(
+        api_key=settings.anthropic_api_key,
+        timeout=settings.openai_timeout_seconds,
+        max_retries=1,
+    ) as client:
+        message = await client.messages.create(
+            model=settings.anthropic_model_name,
+            max_tokens=_MAX_OUTPUT_TOKENS + _MAX_REASONING_TOKENS,
+            output_config={"effort": "medium"},
+            system=system["content"],
+            messages=request,
+        )
+    if message.stop_reason != "end_turn":
+        raise ExtractionError("The extraction service did not finish")
+    text = "".join(block.text for block in message.content if block.type == "text")
+    return _parse_json_response(text)
+
+
+async def _read(settings: Settings, messages: list[dict[str, Any]]) -> dict[str, Any]:
+    """Claude first; OpenAI when Claude is not set up or fails."""
+    if settings.anthropic_api_key:
+        try:
+            return await _claude_message(settings, messages)
+        except Exception as exc:  # noqa: BLE001 - the backup covers any failure
+            if not settings.openai_api_key:
+                raise
+            # Type only: the message may echo document content.
+            logger.warning("Claude extraction failed: %s", type(exc).__name__)
+    return await _chat_completion(settings, messages)
 
 
 async def _chat_completion(
@@ -339,7 +404,7 @@ async def extract_policy(
         ]
 
     try:
-        raw = await _chat_completion(settings, messages)
+        raw = await _read(settings, messages)
     except ExtractionError:
         raise
     except Exception as exc:  # noqa: BLE001 - network/JSON failure
