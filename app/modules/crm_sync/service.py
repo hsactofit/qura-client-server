@@ -42,8 +42,10 @@ from app.db.models.support import SupportTicket, TicketMessage
 from app.modules.policies.coverage import (
     CATEGORY_TO_TYPE,
     insurer_display_name,
+    is_later_term,
     merge_details,
     normalize_details,
+    previous_terms,
 )
 
 logger = logging.getLogger("qura.crm_sync")
@@ -201,6 +203,16 @@ async def _policy_number_taken(
     return (await session.execute(stmt.limit(1))).first() is not None
 
 
+def _holds_older_term(target: Policy, crm_end: date | None) -> bool:
+    """True when the CRM still shows a term the client has since renewed."""
+    earlier = previous_terms(target.details)
+    if not earlier:
+        return False
+    # An advisor moving the old term's end by a few days is still the old term.
+    old_end = date.fromisoformat(earlier[0]["end_date"]) if earlier[0].get("end_date") else None
+    return crm_end is None or not is_later_term(crm_end, old_end)
+
+
 async def _apply_policy(session: AsyncSession, row: Any) -> None:
     user_id = row["user_id"]
     target = await _find_target(session, row)
@@ -221,6 +233,26 @@ async def _apply_policy(session: AsyncSession, row: Any) -> None:
         "end_date": _day(row["expiry_date"]),
         "status": _STATUS.get(row["status"], "active"),
     }
+    if (
+        target is not None
+        and target.crm_policy_id is None
+        and target.policy_source != "advisor"
+        and target.document_file_id is not None
+        and is_later_term(target.end_date, fields["end_date"])
+    ):
+        # The advisor had this policy before the client uploaded its next term:
+        # the CRM's term is history here too.
+        term = {k: (str(v) if v is not None else None) for k, v in fields.items()}
+        target.details = {**(target.details or {}), "previous_terms": [term]}
+
+    if target is not None and _holds_older_term(target, fields["end_date"]):
+        # The client renewed this policy here and the CRM has not taken up the new
+        # term yet: its dates would undo the renewal. It is applied once it has.
+        target.crm_policy_id = row["id"]
+        target.crm_synced_at = row["updated_at"]
+        await session.flush()
+        return
+
     created = False
     if target is None:
         created = True
@@ -289,8 +321,8 @@ async def _apply_policy(session: AsyncSession, row: Any) -> None:
         _notify(
             session,
             user_id,
-            "Policy verified",
-            f"Your Qura advisor checked and verified {label}.",
+            "Policy details updated",
+            f"Your Qura advisor updated the details of {label}.",
             "success",
             target.id,
         )
@@ -402,6 +434,8 @@ _CLAIM_STATUS = {
     "UNDER_REVIEW": ("in_review", "Under review by the insurer"),
     "APPROVED": ("approved", "Claim approved"),
     "REJECTED": ("rejected", "Claim rejected"),
+    # The portal has no withdrawn state; the note tells the client why it is closed.
+    "WITHDRAWN": ("rejected", "Claim withdrawn"),
     "SETTLED": ("settled", "Claim settled"),
 }
 

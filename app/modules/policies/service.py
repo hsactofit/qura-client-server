@@ -14,8 +14,9 @@ is ever fabricated — a field unknown to both the user and the model stays null
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -155,8 +156,12 @@ def _reviewed_extraction(reviewed: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {
         field: reviewed.get(field) for field in extraction.EXTRACTION_FIELDS
     }
-    out["benefits"] = coverage._str_list(reviewed.get("benefits"), 12)
-    out["exclusions"] = coverage._str_list(reviewed.get("exclusions"), 12)
+    out["benefits"] = coverage._str_list(
+        reviewed.get("benefits"), extraction.MAX_POINTS
+    )
+    out["exclusions"] = coverage._str_list(
+        reviewed.get("exclusions"), extraction.MAX_POINTS
+    )
     out["details"] = coverage.normalize_details(reviewed.get("details"))
     return out
 
@@ -202,9 +207,105 @@ async def _find_duplicate(
             select(Policy).where(
                 Policy.user_id == user_id, Policy.policy_number == policy_number
             )
+            # A renewal rewrites this row: two uploads at once take turns.
+            .with_for_update()
         )
         return result.scalar_one_or_none()
     return None
+
+
+_INSURER_FILLER = frozenset({
+    "the", "general", "insurance", "assurance", "company", "co", "limited", "ltd",
+    "pvt", "private", "corporation", "of", "and", "india",
+})
+
+
+def _insurer_words(name: str | None) -> set[str]:
+    words = set(re.findall(r"[a-z0-9]+", (name or "").lower()))
+    return (words - _INSURER_FILLER) or words
+
+
+def _same_insurer(on_file: str | None, uploaded: str | None) -> bool:
+    """"ICICI Lombard" and "ICICI Lombard General Insurance Co. Ltd." are one company."""
+    a, b = _insurer_words(on_file), _insurer_words(uploaded)
+    # The CRM's name for a company it has no code for says nothing either way.
+    if not a or on_file == coverage.INSURER_NAMES["OTHER"]:
+        return True
+    return a <= b or b <= a
+
+
+def _is_renewal(
+    on_file: Policy,
+    *,
+    policy_number: str | None,
+    insurer_name: str | None,
+    start_date: date | None,
+    end_date: date | None,
+) -> bool:
+    """True when an upload is the next term of a policy already on file."""
+    if not policy_number or on_file.policy_number != policy_number:
+        return False
+    if not coverage.is_later_term(end_date, on_file.end_date):
+        return False
+    if start_date and on_file.start_date and start_date <= on_file.start_date:
+        return False
+    return _same_insurer(on_file.insurer_name, insurer_name)
+
+
+def _term_record(policy: Policy) -> dict[str, Any]:
+    """The term now on a policy row, as kept in ``details.previous_terms``."""
+
+    def number(value: Any) -> float | None:
+        return float(value) if value is not None else None
+
+    return {
+        "insurer_name": policy.insurer_name,
+        "policy_type": policy.policy_type,
+        "start_date": policy.start_date.isoformat() if policy.start_date else None,
+        "end_date": policy.end_date.isoformat() if policy.end_date else None,
+        "coverage_amount": number(policy.coverage_amount),
+        "premium_amount": number(policy.premium_amount),
+        "premium_frequency": policy.premium_frequency,
+        "nominee_name": policy.nominee_name,
+        "nominee_relationship": policy.nominee_relationship,
+        "benefits": policy.benefits or [],
+        "exclusions": policy.exclusions or [],
+        "details": coverage.normalize_details(policy.details),
+        "status": policy.status,
+        "verification_status": policy.verification_status,
+        "document_file_id": str(policy.document_file_id) if policy.document_file_id else None,
+        "document_original_name": policy.document_original_name,
+        "replaced_at": datetime.now(UTC).isoformat(),
+    }
+
+
+def renew_policy(policy: Policy, values: dict[str, Any]) -> None:
+    """Put a new term on the client's existing policy row.
+
+    One row per policy number is the rule on both sides (the unique index here,
+    DUPLICATE_POLICY in the CRM), and claims, assets and requests point at the
+    row. So the row moves on to the new term and the old one, with its dates and
+    document, goes to the front of ``details.previous_terms``.
+    """
+    history = [_term_record(policy), *coverage.previous_terms(policy.details)]
+    for key, value in values.items():
+        setattr(policy, key, value)
+    policy.details = {**values["details"], "previous_terms": history}
+
+
+async def _is_document_of(session: AsyncSession, policy: Policy, sha256: str | None) -> bool:
+    """True when this file is already on the policy, for this or an earlier term."""
+    ids = {str(policy.document_file_id)} | {
+        str(term.get("document_file_id")) for term in coverage.previous_terms(policy.details)
+    }
+    files = await session.execute(
+        select(StoredFile).where(
+            StoredFile.owner_user_id == policy.user_id,
+            StoredFile.sha256 == sha256,
+            StoredFile.purpose == "policy",
+        )
+    )
+    return any(str(stored.id) in ids for stored in files.scalars().all())
 
 
 @dataclass
@@ -213,6 +314,9 @@ class UploadOutcome:
     extraction_used: bool
     duplicate: bool
     message: str
+    # Set when the upload was the next term of a policy already on file: the
+    # day the term it replaced ends.
+    renewed_from: date | None = None
 
 
 async def upload_policy(
@@ -230,7 +334,8 @@ async def upload_policy(
 
     Storage and the DB row are kept consistent: if persistence fails after the
     document is written, the stored file is removed (compensation). Duplicate
-    resubmissions return the existing record instead of creating another.
+    resubmissions return the existing record instead of creating another; the
+    next term of a policy on file renews that record (see ``renew_policy``).
 
     A manually uploaded document is explicitly NOT treated as insurer proof: the
     record is saved as ``verification_status = self_reported``.
@@ -299,7 +404,20 @@ async def upload_policy(
         duplicate = await _find_duplicate(
             session, user_id, sha256=sha256, policy_number=policy_number
         )
-        if duplicate is not None:
+        renews = (
+            document is not None
+            and duplicate is not None
+            and _is_renewal(
+                duplicate,
+                policy_number=policy_number,
+                insurer_name=insurer_name,
+                start_date=start_date,
+                end_date=end_date,
+            )
+            # The very same file is never a new term, whatever dates came with it.
+            and not await _is_document_of(session, duplicate, sha256)
+        )
+        if duplicate is not None and not renews:
             # Idempotent: don't create a second record; drop the just-written file.
             if storage_key is not None:
                 storage.delete_quietly(settings, storage_key)
@@ -323,28 +441,33 @@ async def upload_policy(
             session.add(stored_file)
             await session.flush()
 
-        policy = Policy(
-            user_id=user_id,
-            policy_number=policy_number,
-            policy_type=policy_type,
-            insurer_name=insurer_name,
-            coverage_amount=coverage_amount,
-            premium_amount=premium_amount,
-            premium_frequency=_clean_str(merged.get("premium_frequency"), 20),
-            start_date=start_date,
-            end_date=end_date,
-            status="active",
-            nominee_name=_clean_str(merged.get("nominee_name"), 200),
-            nominee_relationship=_clean_str(merged.get("nominee_relationship"), 50),
-            policy_source="uploaded",
-            verification_status="self_reported",
-            benefits=extracted.get("benefits") or [],
-            exclusions=extracted.get("exclusions") or [],
-            details=coverage.normalize_details(extracted.get("details")),
-            document_original_name=original_name,
-            document_file_id=stored_file.id if stored_file is not None else None,
-        )
-        session.add(policy)
+        values: dict[str, Any] = {
+            "policy_number": policy_number,
+            "policy_type": policy_type,
+            "insurer_name": insurer_name,
+            "coverage_amount": coverage_amount,
+            "premium_amount": premium_amount,
+            "premium_frequency": _clean_str(merged.get("premium_frequency"), 20),
+            "start_date": start_date,
+            "end_date": end_date,
+            "status": "active",
+            "nominee_name": _clean_str(merged.get("nominee_name"), 200),
+            "nominee_relationship": _clean_str(merged.get("nominee_relationship"), 50),
+            "verification_status": "self_reported",
+            "benefits": extracted.get("benefits") or [],
+            "exclusions": extracted.get("exclusions") or [],
+            "details": coverage.normalize_details(extracted.get("details")),
+            "document_original_name": original_name,
+            "document_file_id": stored_file.id if stored_file is not None else None,
+        }
+        renewed_from: date | None = None
+        if duplicate is not None:
+            renewed_from = duplicate.end_date
+            renew_policy(duplicate, values)
+            policy = duplicate
+        else:
+            policy = Policy(user_id=user_id, policy_source="uploaded", **values)
+            session.add(policy)
         try:
             await session.flush()
         except IntegrityError as exc:
@@ -366,7 +489,8 @@ async def upload_policy(
         policy=policy,
         extraction_used=extraction_used,
         duplicate=False,
-        message="Policy saved",
+        message="Policy renewed" if renewed_from else "Policy saved",
+        renewed_from=renewed_from,
     )
 
 

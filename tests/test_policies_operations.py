@@ -427,3 +427,241 @@ def test_download_without_document_is_404(db_client, store) -> None:
 def test_download_requires_auth(db_client, store) -> None:
     resp = db_client.get("/api/client/policies/some-id/download")
     assert resp.status_code == 401
+
+
+# --- Renewals ----------------------------------------------------------------
+
+_TERM_1 = {
+    "policy_number": "MOT-77",
+    "policy_type": "motor",
+    "insurer_name": "ICICI Lombard",
+    "premium_amount": "9000",
+    "start_date": "2025-04-01",
+    "end_date": "2026-03-31",
+}
+_TERM_2 = {
+    **_TERM_1,
+    "insurer_name": "ICICI Lombard General Insurance Co. Ltd.",
+    "premium_amount": "9900",
+    "start_date": "2026-04-01",
+    "end_date": "2027-03-31",
+}
+
+
+def _upload(db_client, headers, fields, name, content=None):  # type: ignore[no-untyped-def]
+    files = None
+    if name:
+        files = {"document": (name, content or _MINIMAL_PDF + name.encode(), "application/pdf")}
+    resp = db_client.post(
+        "/api/client/policies/upload", data=fields, files=files, headers=headers
+    )
+    assert resp.status_code == 200, resp.text
+    return resp.json()["data"]
+
+
+def test_upload_of_next_term_renews_the_same_policy(db_client, store) -> None:
+    from app.db.models.policies import Policy
+
+    headers = _auth(db_client, store)
+    first = _upload(db_client, headers, _TERM_1, "old.pdf")
+    old_file = store.data[Policy][0].document_file_id
+    second = _upload(db_client, headers, _TERM_2, "new.pdf")
+
+    assert first["renewed_from"] is None
+    assert second["duplicate"] is False
+    assert second["renewed_from"] == "2026-03-31"
+    assert second["policy"]["id"] == first["policy"]["id"]
+    assert second["policy"]["end_date"] == "2027-03-31"
+    assert second["policy"]["premium_amount"] == 9900
+    # History is server-side only.
+    assert "previous_terms" not in second["policy"]["details"]
+
+    [policy] = store.data[Policy]
+    [term] = policy.details["previous_terms"]
+    assert (term["start_date"], term["end_date"]) == ("2025-04-01", "2026-03-31")
+    assert term["premium_amount"] == 9000
+    assert term["document_file_id"] == str(old_file)
+    assert term["document_original_name"] == "old.pdf"
+    assert policy.document_file_id != old_file
+    download = db_client.get(f"/api/client/policies/{policy.id}/download")
+    assert download.content.endswith(b"new.pdf")
+
+
+def test_old_or_repeated_files_after_a_renewal_are_duplicates(db_client, store) -> None:
+    from app.db.models.policies import Policy
+
+    headers = _auth(db_client, store)
+    _upload(db_client, headers, _TERM_1, "old.pdf")
+    _upload(db_client, headers, _TERM_2, "new.pdf")
+    later = {**_TERM_2, "start_date": "2027-04-01", "end_date": "2028-03-31"}
+    for fields, name in ((_TERM_1, "old.pdf"), (_TERM_2, "new.pdf"), (later, "old.pdf")):
+        again = _upload(db_client, headers, fields, name)
+        assert again["duplicate"] is True
+        assert again["renewed_from"] is None
+    _upload(db_client, headers, later, "third.pdf")
+    [policy] = store.data[Policy]
+    assert [t["end_date"] for t in policy.details["previous_terms"]] == [
+        "2027-03-31",
+        "2026-03-31",
+    ]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"end_date": "2026-03-31"},
+        {"end_date": "2026-04-10"},  # a corrected date, not a new term
+        {"start_date": "2025-04-01"},  # same start: the same term read differently
+        {"insurer_name": "HDFC ERGO"},
+        {"end_date": ""},
+    ],
+)
+def test_same_number_that_is_not_a_next_term_stays_a_duplicate(
+    db_client, store, change
+) -> None:
+    from app.db.models.policies import Policy
+
+    headers = _auth(db_client, store)
+    _upload(db_client, headers, _TERM_1, "old.pdf")
+    base = {**_TERM_2, "start_date": "", **change}
+    assert _upload(db_client, headers, base, "new.pdf")["duplicate"] is True
+    [policy] = store.data[Policy]
+    assert policy.end_date.isoformat() == "2026-03-31"
+    assert "previous_terms" not in policy.details
+
+
+def test_renewal_needs_the_new_document(db_client, store) -> None:
+    headers = _auth(db_client, store)
+    _upload(db_client, headers, _TERM_1, "old.pdf")
+    assert _upload(db_client, headers, _TERM_2, None)["duplicate"] is True
+
+
+def test_another_clients_policy_is_never_renewed(db_client, store) -> None:
+    from app.db.models.policies import Policy
+
+    _upload(db_client, _auth(db_client, store, "b@quramail.io"), _TERM_1, "old.pdf")
+    db_client.cookies.clear()
+    mine = _upload(db_client, _auth(db_client, store), _TERM_2, "new.pdf")
+    assert (mine["duplicate"], mine["renewed_from"]) == (False, None)
+    assert len(store.data[Policy]) == 2
+
+
+def test_reviewed_reading_keeps_twenty_points_and_no_forged_history(db_client, store) -> None:
+    import json
+
+    from app.db.models.policies import Policy
+
+    headers = _auth(db_client, store)
+    points = [f"Point {n}" for n in range(25)]
+    reading = {
+        "benefits": points,
+        "exclusions": points,
+        "details": {"previous_terms": [{"end_date": "2020-01-01"}]},
+    }
+    data = _upload(db_client, headers, {**_TERM_1, "extracted": json.dumps(reading)}, "p.pdf")
+    assert data["policy"]["benefits"] == points[:20]
+    assert data["policy"]["exclusions"] == points[:20]
+    assert "previous_terms" not in store.data[Policy][0].details
+
+
+# --- The CRM's copy of a renewed policy --------------------------------------
+
+
+@pytest.mark.parametrize("source", ["uploaded", "advisor"])
+async def test_crm_sync_does_not_undo_a_renewal(store, source) -> None:
+    import uuid
+    from datetime import UTC, date, datetime
+
+    from app.db.models.policies import Policy
+    from app.modules.crm_sync.service import _apply_policy
+    from app.modules.policies.service import renew_policy
+
+    from tests.fakes import FakeSession
+
+    class Session(FakeSession):
+        async def get(self, model, key):  # type: ignore[no-untyped-def]
+            return next((r for r in store.data[model] if r.id == key), None)
+
+    policy = Policy(
+        user_id=uuid.uuid4(),
+        policy_number="MOT-77",
+        policy_source=source,
+        verification_status="advisor_verified",
+        status="active",
+        end_date=date(2026, 3, 31),
+        details={},
+    )
+    store.seed(policy)
+    renew_policy(
+        policy,
+        {
+            "end_date": date(2027, 3, 31),
+            "status": "active",
+            "verification_status": "self_reported",
+            "details": {},
+            "document_file_id": uuid.uuid4(),
+        },
+    )
+    row = {
+        "id": uuid.uuid4(), "client_policy_id": policy.id, "user_id": policy.user_id,
+        "insurer_id": "ICICI_LOMBARD", "category_id": "MOTOR", "policy_number": "MOT-77",
+        "start_date": None, "expiry_date": datetime(2026, 3, 31), "premium": None,
+        "sum_insured": None, "status": "expired", "verified_at": datetime(2025, 5, 1),
+        "details": {"coverage": {"plan_name": "Plan"}}, "document_id": None,
+        "updated_at": datetime(2026, 4, 1, tzinfo=UTC),
+    }
+    await _apply_policy(Session(store), row)
+    assert (policy.end_date, policy.status) == (date(2027, 3, 31), "active")
+    assert policy.verification_status == "self_reported"
+    assert policy.crm_synced_at == row["updated_at"]
+
+    # The advisor corrects the old term's end by a few days: still the old term.
+    corrected = {**row, "expiry_date": datetime(2026, 4, 3)}
+    await _apply_policy(Session(store), corrected)
+    assert (policy.end_date, policy.status) == (date(2027, 3, 31), "active")
+
+    # Once the CRM holds the new term, an advisor's correction comes through again.
+    taken_up = {**row, "expiry_date": datetime(2027, 3, 30), "status": "active"}
+    await _apply_policy(Session(store), taken_up)
+    assert policy.end_date == date(2027, 3, 30)
+    assert policy.verification_status == "advisor_verified"
+    assert policy.details["plan_name"] == "Plan"
+    assert policy.details["previous_terms"][0]["end_date"] == "2026-03-31"
+
+
+async def test_crm_sync_keeps_an_upload_newer_than_the_advisors_copy(store) -> None:
+    import uuid
+    from datetime import UTC, date, datetime
+
+    from app.db.models.policies import Policy
+    from app.modules.crm_sync.service import _apply_policy
+
+    from tests.fakes import FakeSession
+
+    policy = Policy(
+        user_id=uuid.uuid4(), policy_number="MOT-77", policy_source="uploaded",
+        verification_status="self_reported", status="active", end_date=date(2027, 3, 31),
+        details={}, document_file_id=uuid.uuid4(),
+    )
+    store.seed(policy)
+    row = {
+        "id": uuid.uuid4(), "client_policy_id": None, "user_id": policy.user_id,
+        "insurer_id": "ICICI_LOMBARD", "category_id": "MOTOR", "policy_number": "MOT-77",
+        "start_date": None, "expiry_date": datetime(2026, 3, 31), "premium": 9000,
+        "sum_insured": None, "status": "expired", "verified_at": datetime(2025, 5, 1),
+        "details": {}, "document_id": None, "updated_at": datetime(2026, 4, 1, tzinfo=UTC),
+    }
+
+    class Session(FakeSession):
+        async def execute(self, statement):  # type: ignore[no-untyped-def]
+            # No row is linked yet; the match is by number.
+            linked = "policies.crm_policy_id =" in str(statement)
+            return type(await super().execute(statement))([] if linked else [policy])
+
+    for _ in range(2):  # the second pass must not undo it either
+        row["client_policy_id"] = None
+        await _apply_policy(Session(store), row)
+        assert (policy.end_date, policy.status) == (date(2027, 3, 31), "active")
+    assert policy.crm_policy_id == row["id"]
+    [term] = policy.details["previous_terms"]
+    assert term["end_date"] == "2026-03-31"

@@ -36,6 +36,11 @@ advisor corrects in the CRM) means the same thing on both sides:
 ``life`` / ``travel`` / ``property`` / ``premium_breakdown`` are only set for
 the policy types they apply to (None otherwise).
 
+The portal row alone may also carry ``previous_terms``: earlier terms of the same
+policy number, newest first, kept when a renewal replaced them (see
+service.renew_policy). It is history, never part of a reading: normalize_details
+drops it and merge_details carries it over.
+
 Benefits and exclusions live in their own policy columns. Everything here is a
 best-effort reading: unknown values are ``None`` / empty, never guessed.
 
@@ -45,6 +50,7 @@ categories vs. portal display names and policy types).
 
 from __future__ import annotations
 
+from datetime import date
 from typing import Any
 
 # CRM insurer codes (crm.policies.insurer_id) -> display names. Kept in step
@@ -264,6 +270,17 @@ def normalize_details(raw: Any) -> dict[str, Any]:
     }
 
 
+# A new end date this many days past the one on file is a new term, not a
+# correction of the same one.
+RENEWAL_MIN_DAYS = 30
+
+
+def is_later_term(new_end: date | None, old_end: date | None) -> bool:
+    if new_end is None or old_end is None:
+        return False
+    return (new_end - old_end).days >= RENEWAL_MIN_DAYS
+
+
 _OPTIONAL_BLOCKS = ("vehicle", "life", "travel", "property", "premium_breakdown")
 
 
@@ -284,4 +301,13 @@ def merge_details(base: Any, update: Any) -> dict[str, Any]:
                 merged[key] = None
         elif value not in (None, [], ""):
             merged[key] = value
+    history = previous_terms(base)
+    if history:
+        merged["previous_terms"] = history
     return merged
+
+
+def previous_terms(details: Any) -> list[dict[str, Any]]:
+    """Earlier terms kept on a renewed policy, newest first."""
+    terms = _dict(details).get("previous_terms")
+    return [t for t in terms if isinstance(t, dict)] if isinstance(terms, list) else []

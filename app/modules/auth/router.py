@@ -2,11 +2,14 @@
 
 Paths match the EXISTING frontend contract (src/constants/apiRoutes.ts):
   POST /auth/signup, /auth/signin, /auth/signout
+  POST /auth/delete-account               (close own account; Google Play rule)
+  POST /auth/social                       (Google / Apple, Firebase ID token)
+  POST /auth/phone                        (mobile number, Firebase Phone Auth)
   GET  /auth/session                      (session bootstrap)
   POST /auth/invite/verify
   POST /auth/forgot-password, /auth/reset-password
 
-CSRF policy: signup/signin/forgot/reset/invite-verify are public bootstrap
+CSRF policy: signup/signin/social/phone/forgot/reset/invite-verify are public bootstrap
 endpoints that establish or do not require a session, so the double-submit CSRF
 check does not apply (the session cookie is only issued on success). signout is
 cookie-authenticated and therefore CSRF-protected. On every successful auth the
@@ -21,18 +24,22 @@ import logging
 from fastapi import APIRouter, Depends, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core import firebase_tokens, storage
 from app.core.config import Settings, get_settings
 from app.core.cookies import clear_auth_cookies, set_csrf_cookie, set_session_cookie
 from app.core.envelope import success
+from app.core.errors import ApiError
 from app.core.security import CurrentUser, enforce_csrf, require_authenticated
 from app.core.sessions import generate_csrf_token, issue_session_token
 from app.db.session import get_session
 from app.modules.auth import service
 from app.modules.auth.schemas import (
     ForgotPasswordRequest,
+    PhoneTokenRequest,
     ResetPasswordRequest,
     SignInRequest,
     SignUpRequest,
+    SocialSignInRequest,
     VerifyInviteRequest,
 )
 from app.modules.auth.service import _load_profile
@@ -92,6 +99,60 @@ async def signin(
     )
 
 
+@router.post("/social")
+async def social_signin(
+    body: SocialSignInRequest,
+    response: Response,
+    session: AsyncSession = Depends(get_session),
+    settings: Settings = Depends(get_settings),
+) -> dict:
+    """Google / Apple sign-in with a Firebase ID token.
+
+    Signs in the account with the token's verified email, or creates a client
+    account for it. Issues the same session + CSRF cookies as /signin.
+    """
+    identity = await firebase_tokens.verify_or_raise(
+        body.id_token, settings.firebase_project_id, body.provider
+    )
+
+    user, created = await service.social_sign_in(session, identity, body.full_name)
+    profile = await _load_profile(session, user.id)
+    payload = await _issue_auth(response, settings, user)
+    return success(
+        {
+            "user": user_to_dict(user, profile),
+            "csrf_token": payload["csrf_token"],
+            "created": created,
+        },
+        "Account created" if created else "Signed in",
+    )
+
+
+@router.post("/phone")
+async def phone_signin(
+    body: PhoneTokenRequest,
+    response: Response,
+    session: AsyncSession = Depends(get_session),
+    settings: Settings = Depends(get_settings),
+) -> dict:
+    """Mobile-number sign-in with a Firebase Phone Auth ID token.
+
+    Firebase sends and checks the SMS code; this verifies the resulting token
+    and signs in the account that has verified that number. Issues the same
+    session + CSRF cookies as /signin.
+    """
+    identity = await firebase_tokens.verify_or_raise(
+        body.id_token, settings.firebase_project_id, "phone"
+    )
+    user = await service.phone_sign_in(session, identity)
+    profile = await _load_profile(session, user.id)
+    payload = await _issue_auth(response, settings, user)
+    return success(
+        {"user": user_to_dict(user, profile), "csrf_token": payload["csrf_token"]},
+        "Signed in",
+    )
+
+
 @router.get("/session")
 async def get_session_bootstrap(
     response: Response,
@@ -101,7 +162,6 @@ async def get_session_bootstrap(
 ) -> dict:
     # Rotate the CSRF cookie on bootstrap so the SPA always has a fresh token;
     # the session cookie is left as-is (no silent re-issue / sliding renewal).
-    from app.core.errors import ApiError
     from app.modules.auth.service import get_user_by_email  # local import avoids cycle
 
     db_user = await get_user_by_email(session, user.email)
@@ -135,6 +195,32 @@ async def signout(
         await service.revoke_all_sessions(session, db_user)
     clear_auth_cookies(response, settings)
     return success(None, "Signed out")
+
+
+@router.post("/delete-account")
+async def delete_account(
+    response: Response,
+    _csrf: None = Depends(enforce_csrf),
+    user: CurrentUser = Depends(require_authenticated),
+    session: AsyncSession = Depends(get_session),
+    settings: Settings = Depends(get_settings),
+) -> dict:
+    """Close the signed-in person's account and erase their personal details.
+
+    Cookie-authenticated, so CSRF-protected like signout. See
+    ``service.delete_account`` for what is erased and what is kept.
+    """
+    db_user = await service.get_user_by_email(session, user.email)
+    if db_user is None:
+        raise ApiError("Account not found", status_code=404)
+    keys = await service.delete_account(session, db_user)
+    # Files go only once the database change is saved, so a failed commit
+    # never leaves records pointing at missing files.
+    await session.commit()
+    for key in keys:
+        storage.delete_quietly(settings, key)
+    clear_auth_cookies(response, settings)
+    return success(None, "Your account has been deleted")
 
 
 @router.post("/invite/verify")

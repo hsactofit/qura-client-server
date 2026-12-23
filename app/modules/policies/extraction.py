@@ -50,6 +50,8 @@ EXTRACTION_FIELDS = (
 
 _MAX_TEXT_CHARS = 40000
 _MAX_OUTPUT_TOKENS = 6000
+# Benefits / exclusions kept from a reading (the prompt asks for no more).
+MAX_POINTS = 20
 _MAX_SCAN_PAGES = 8
 _SCAN_DPI = 170
 
@@ -198,8 +200,8 @@ def _normalise(raw: dict[str, Any]) -> dict[str, Any]:
         if value in ("", [], {}):
             value = None
         result[field] = value
-    result["benefits"] = coverage._str_list(raw.get("benefits"), 20)
-    result["exclusions"] = coverage._str_list(raw.get("exclusions"), 20)
+    result["benefits"] = coverage._str_list(raw.get("benefits"), MAX_POINTS)
+    result["exclusions"] = coverage._str_list(raw.get("exclusions"), MAX_POINTS)
     result["details"] = coverage.normalize_details(raw.get("details"))
     return result
 

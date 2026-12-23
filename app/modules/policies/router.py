@@ -153,6 +153,10 @@ async def upload_policy(
             "policy": policy_to_dict(outcome.policy),
             "extraction_used": outcome.extraction_used,
             "duplicate": outcome.duplicate,
+            # The end date of the term this upload renewed, else null.
+            "renewed_from": (
+                outcome.renewed_from.isoformat() if outcome.renewed_from else None
+            ),
         },
         outcome.message,
     )
